@@ -1,0 +1,140 @@
+name: deploy
+
+# Push na main = deploy: publica a imagem no ECR, registra uma revisão nova da task definition com a imagem
+# do commit e roda `init-db` uma vez com ela. O EventBridge Scheduler aponta para a FAMÍLIA da task (sem revisão),
+# então a próxima rodada agendada já usa a revisão nova.
+#
+# Rollback: rode este workflow à mão com `imagem_tag` = SHA de um deploy anterior (registra a revisão sem build).
+# Infra (ECR, cluster, agenda, papéis, parâmetros): infra/terraform.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'sql/**'
+      - 'certs/**'
+      - 'requirements.txt'
+      - 'Dockerfile'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+    inputs:
+      imagem_tag:
+        description: 'Tag já publicada no ECR para (re)instalar sem build (vazio = build do commit atual)'
+        required: false
+        default: ''
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-termometria-cron
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  AWS_ROLE_ARN: arn:aws:iam::652248993173:role/quasar-termometria-cron-github-actions
+  ECR_REPOSITORY: quasar-termometria-cron
+  FAMILIA: termometria-cron-prod
+  AGENDA: termometria-cron-prod
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    if: ${{ inputs.imagem_tag == '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  deploy:
+    needs: testes
+    if: ${{ always() && (needs.testes.result == 'success' || needs.testes.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Credenciais (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login no ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build e push da imagem
+        id: imagem
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          TAG_PRONTA: ${{ inputs.imagem_tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="$REGISTRY/$ECR_REPOSITORY"
+          if [ -n "$TAG_PRONTA" ]; then
+            aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$TAG_PRONTA" >/dev/null
+            echo "ref=$IMAGE:$TAG_PRONTA" >> "$GITHUB_OUTPUT"; echo "-- reinstalando $IMAGE:$TAG_PRONTA (sem build)"; exit 0
+          fi
+          docker build --platform linux/amd64 \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=${{ github.sha }} \
+            -t "$IMAGE:${{ github.sha }}" -t "$IMAGE:latest" .
+          docker push "$IMAGE:${{ github.sha }}"
+          docker push "$IMAGE:latest"
+          echo "ref=$IMAGE:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Registrar revisão nova da task
+        id: revisao
+        env:
+          IMAGEM: ${{ steps.imagem.outputs.ref }}
+        run: |
+          set -euo pipefail
+          aws ecs describe-task-definition --task-definition "$FAMILIA" --query taskDefinition > atual.json
+          jq --arg img "$IMAGEM" '
+            .containerDefinitions[0].image = $img
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .deregisteredAt)' atual.json > nova.json
+          ARN=$(aws ecs register-task-definition --cli-input-json file://nova.json \
+                  --query taskDefinition.taskDefinitionArn --output text)
+          echo "arn=$ARN" >> "$GITHUB_OUTPUT"
+          echo "-- registrada $ARN"
+
+      - name: Aplicar o schema (init-db) com a revisão nova
+        env:
+          ARN: ${{ steps.revisao.outputs.arn }}
+        run: |
+          set -euo pipefail
+          aws scheduler get-schedule --name "$AGENDA" > agenda.json
+          CLUSTER=$(jq -r .Target.Arn agenda.json)
+          REDE=$(jq -c '.Target.EcsParameters.NetworkConfiguration.awsvpcConfiguration
+                        | {awsvpcConfiguration: {subnets: .Subnets, securityGroups: .SecurityGroups,
+                                                 assignPublicIp: .AssignPublicIp}}' agenda.json)
+          CONTAINER=$(jq -r '.containerDefinitions[0].name' nova.json)
+          TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$ARN" --launch-type FARGATE \
+                   --network-configuration "$REDE" \
+                   --overrides "{\"containerOverrides\":[{\"name\":\"$CONTAINER\",\"command\":[\"init-db\"]}]}" \
+                   --query 'tasks[0].taskArn' --output text)
+          echo "-- init-db: $TASK"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK"
+          CODIGO=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" \
+                     --query 'tasks[0].containers[0].exitCode' --output text)
+          echo "-- init-db terminou com código $CODIGO"
+          [ "$CODIGO" = "0" ] || { echo "::error::init-db falhou (código $CODIGO); ver CloudWatch /termometria-cron/prod"; exit 1; }
+
+      - name: Resumo
+        if: always()
+        run: |
+          {
+            echo "## Deploy termometria-cron"; echo
+            echo "| | |"; echo "|---|---|"
+            echo "| Imagem | \`${{ steps.imagem.outputs.ref }}\` |"
+            echo "| Revisão | \`${{ steps.revisao.outputs.arn }}\` |"
+            echo "| Resultado | ${{ job.status }} |"
+            echo; echo "Logs: CloudWatch \`/termometria-cron/prod\` · métricas \`Quasar/TermometriaCron\`"
+          } >> "$GITHUB_STEP_SUMMARY"

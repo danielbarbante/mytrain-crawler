@@ -1,0 +1,25 @@
+# Apoio para testes locais: PostGIS + o job.
+#   docker compose up -d db
+#   docker compose run --rm cron init-db
+#   docker compose run --rm cron            # uma rodada
+#   docker compose run --rm cron backfill
+services:
+  db:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: quasar_infra_db
+      POSTGRES_USER: quasar
+      POSTGRES_PASSWORD: quasar
+    ports:
+      - "55433:5432"
+
+  cron:
+    build: .
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_USER: quasar
+      DB_PASSWORD: quasar
+    depends_on:
+      - db

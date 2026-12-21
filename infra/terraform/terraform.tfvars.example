@@ -1,0 +1,22 @@
+# Copie para terraform.tfvars (ignorado pelo Git) e preencha com a rede real.
+vpc_id                = "vpc-xxxxxxxx"
+subnet_ids            = ["subnet-aaaaaaaa", "subnet-bbbbbbbb"]
+assign_public_ip      = false           # true se as subnets forem públicas sem NAT
+rds_security_group_id = "sg-xxxxxxxx"   # SG do RDS de destino (ganha entrada 5432 vinda da task)
+# ecs_cluster_arn     = ""              # cluster existente; vazio cria quasar-jobs-prod
+
+# Confirme o banco onde está o schema mrs (o mesmo da tabela mrs.pontos_termometros):
+# config = {
+#   DB_HOST             = "quasar-desliz-prod-v4.cvo1zui2ywxt.us-east-2.rds.amazonaws.com"
+#   DB_PORT             = "5432"
+#   DB_NAME             = "quasar_infra_db"
+#   DB_USER             = "ubuntu"
+#   DB_SCHEMA           = "mrs"
+#   PONTOS_TABELA       = "pontos_termometros"
+#   PONTOS_COLUNA       = "<coluna de pontos_termometros que identifica o termômetro>"
+#   PONTOS_CHAVE_SENSOR = "id_local"   # id_local | sigla | nome | controladora | codigo_local
+#   HISTORICO_DESDE     = "2026-09"
+#   MIN_PAUSA_S         = "1"
+#   TIMEOUT_S           = "60"
+#   TENTATIVAS          = "3"
+# }
